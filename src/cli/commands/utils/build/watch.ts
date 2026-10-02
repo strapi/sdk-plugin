@@ -63,6 +63,7 @@ export async function watch(options: WatchOptions): Promise<void> {
 
       bundles.push({
         type: isAdmin ? 'admin' : name,
+        isStrapiServer: exportKey === './strapi-server',
         source: typedExp.source,
         output: {
           cjs: typedExp.require,
@@ -88,6 +89,7 @@ export async function watch(options: WatchOptions): Promise<void> {
       minify: false,
       sourcemap: true,
       silent,
+      logger,
     });
 
     // Enable watch mode

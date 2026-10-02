@@ -33,15 +33,18 @@ const packageJsonSchema = yup.object({
           ? Object.entries(value).reduce(
               (acc, [key, keyValue]) => {
                 if (typeof keyValue === 'object') {
-                  // Standard exports require both import and require
-                  const isStandardExport = key === './strapi-admin' || key === './strapi-server';
+                  // Each standard export needs the condition Strapi reads; the other one is optional.
+                  // The admin build takes `import` as a local plugin's admin entry, and the server
+                  // loader resolves strapi-server with `require` and loads it with require().
+                  const isAdminExport = key === './strapi-admin';
+                  const isServerExport = key === './strapi-server';
                   acc[key] = yup
                     .object({
                       types: yup.string().optional(),
                       source: yup.string().required(),
                       module: yup.string().optional(),
-                      import: isStandardExport ? yup.string().required() : yup.string().optional(),
-                      require: isStandardExport ? yup.string().required() : yup.string().optional(),
+                      import: isAdminExport ? yup.string().required() : yup.string().optional(),
+                      require: isServerExport ? yup.string().required() : yup.string().optional(),
                       default: yup.string().required(),
                     })
                     .noUnknown(true);

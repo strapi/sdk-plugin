@@ -42,6 +42,11 @@ export interface BuildOptions {
 
 export interface BundleConfig {
   type: string;
+  /**
+   * The `./strapi-server` export, which Strapi's plugin loader resolves with `require` and loads
+   * with `require()`. `type` can't tell it apart: a custom `./server` export also gets "server".
+   */
+  isStrapiServer?: boolean;
   source: string;
   output: {
     cjs?: string;
@@ -88,6 +93,7 @@ export async function build(options: BuildOptions): Promise<void> {
 
       bundles.push({
         type: isAdmin ? 'admin' : name,
+        isStrapiServer: exportKey === './strapi-server',
         source: typedExp.source,
         output: {
           cjs: typedExp.require,
@@ -111,6 +117,7 @@ export async function build(options: BuildOptions): Promise<void> {
       minify,
       sourcemap,
       silent,
+      logger,
     });
 
     const { build: viteBuild } = await import('vite');
