@@ -71,7 +71,7 @@
     "nodemon": "^3.1.14",
     "ora": "9.4.1",
     "outdent": "0.8.0",
-    "prettier": "3.9.10",
+    "prettier": "3.10.3",
     "prompts": "^2.4.2",
     "semver": "7.8.6",
     "typescript": "5.9.3",
