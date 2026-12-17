@@ -208,16 +208,70 @@ describe('build command', () => {
       });
     };
 
-    it('should reject import and require pointing to the same file', async () => {
-      await expect(
-        createConfig({ esm: './dist/server/index.js', cjs: 'dist/server/index.js' })
-      ).rejects.toThrow('Remove the "import" condition');
-    });
+    it.each([
+      ['.cjs', './dist/server/index.cjs', ['cjs']],
+      ['.mjs', './dist/server/index.mjs', ['es']],
+      ['.js in a "type": "module" package', './dist/server/index.js', ['es']],
+    ])(
+      'should build one format when import and require share a %s file',
+      async (_, file, formats) => {
+        const config = await createConfig({ esm: file, cjs: file.replace('./', '') });
+
+        expect(config.build?.lib && config.build.lib.formats).toEqual(formats);
+      }
+    );
 
     it('should reject import and require that differ only by case', async () => {
       await expect(
         createConfig({ esm: './dist/server/Index.js', cjs: './dist/server/index.js' })
       ).rejects.toThrow('differ only by case');
+    });
+
+    it('should build ESM for a shared admin .js file in a package that is not "type": "module"', async () => {
+      const { createViteConfig } = await import('../../cli/commands/utils/build/vite-config');
+      const config = await createViteConfig({
+        cwd: getFixturePath('typescript-plugin'),
+        silent: true,
+        bundle: {
+          type: 'admin',
+          source: './admin/src/index.ts',
+          output: { esm: './dist/admin/index.js', cjs: './dist/admin/index.js' },
+        },
+      });
+
+      // Strapi's admin build reads the `import` condition as ESM, whatever package.json#type says
+      expect(config.build?.lib && config.build.lib.formats).toEqual(['es']);
+    });
+
+    it('should reject a shared admin .cjs file', async () => {
+      const { createViteConfig } = await import('../../cli/commands/utils/build/vite-config');
+
+      await expect(
+        createViteConfig({
+          cwd: getFixturePath('typescript-plugin'),
+          silent: true,
+          bundle: {
+            type: 'admin',
+            source: './admin/src/index.ts',
+            output: { esm: './dist/admin/index.cjs', cjs: './dist/admin/index.cjs' },
+          },
+        })
+      ).rejects.toThrow('Strapi\'s admin build reads "import" as an ES module');
+    });
+
+    it('should build CommonJS for a shared .js file in a package that is not "type": "module"', async () => {
+      const { createViteConfig } = await import('../../cli/commands/utils/build/vite-config');
+      const config = await createViteConfig({
+        cwd: getFixturePath('typescript-plugin'),
+        silent: true,
+        bundle: {
+          type: 'server',
+          source: './server/src/index.ts',
+          output: { esm: './dist/server/index.js', cjs: './dist/server/index.js' },
+        },
+      });
+
+      expect(config.build?.lib && config.build.lib.formats).toEqual(['cjs']);
     });
 
     it.each([
@@ -342,6 +396,50 @@ describe('build command', () => {
       expect(warnings).toEqual([]);
     });
 
+    it('should warn about require(esm) and Strapi 5.67.0 for a shared .mjs server file', async () => {
+      const warnings = await collectWarnings(
+        'esm-type-plugin',
+        strapiServer({ esm: './dist/server/index.mjs', cjs: './dist/server/index.mjs' })
+      );
+
+      expect(warnings).toEqual([
+        expect.stringContaining('only from v5.67.0'),
+        expect.stringContaining('Node before 22.12'),
+      ]);
+    });
+
+    it('should warn about require(esm) once for a shared .js server file in a "type": "module" package', async () => {
+      const warnings = await collectWarnings(
+        'esm-type-plugin',
+        strapiServer({ esm: './dist/server/index.js', cjs: './dist/server/index.js' })
+      );
+
+      expect(warnings).toEqual([expect.stringContaining('Node before 22.12')]);
+    });
+
+    it('should not warn for a shared .cjs server file when the peer range starts at 5.67.0', async () => {
+      const warnings = await collectWarnings(
+        'esm-type-plugin',
+        strapiServer({ esm: './dist/server/index.cjs', cjs: './dist/server/index.cjs' }),
+        (pkg) => ({
+          ...pkg,
+          peerDependencies: { ...pkg.peerDependencies, '@strapi/strapi': '^5.67.0' },
+        })
+      );
+
+      expect(warnings).toEqual([]);
+    });
+
+    it('should not warn about require(esm) when no file is shared', async () => {
+      // ./strapi-server, so only the `shared` check keeps the warning from firing
+      const warnings = await collectWarnings(
+        'esm-type-plugin',
+        strapiServer({ esm: './dist/server/index.js' })
+      );
+
+      expect(warnings).toEqual([]);
+    });
+
     it('should not treat a custom ./server export as the Strapi server entry', async () => {
       const warnings = await collectWarnings('esm-type-plugin', {
         type: 'server',
@@ -369,6 +467,58 @@ describe('build command', () => {
       }).catch(() => undefined);
 
       expect(warn).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('import and require pointing to one file', () => {
+    jest.setTimeout(BUILD_TEST_TIMEOUT_MS);
+
+    let cwd: string;
+
+    beforeEach(() => {
+      cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'strapi-sdk-plugin-single-file-'));
+      fs.cpSync(getFixturePath('esm-type-plugin'), cwd, { recursive: true });
+
+      const pkgPath = path.join(cwd, 'package.json');
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+      pkg.exports['./strapi-server'] = {
+        source: './server/src/index.js',
+        import: './dist/server/index.cjs',
+        require: './dist/server/index.cjs',
+        default: './dist/server/index.cjs',
+      };
+      fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2));
+    });
+
+    afterEach(() => {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    });
+
+    it('should build a single file that require and import load as one instance', async () => {
+      const { build } = await import('../../cli/commands/utils/build');
+      const { createLogger } = await import('../../cli/commands/utils/logger');
+      const logger = createLogger({ silent: true, debug: false, timestamp: false });
+
+      await build({ cwd, logger, silent: true });
+
+      expect(fs.readdirSync(path.join(cwd, 'dist/server'))).toEqual(['index.cjs']);
+
+      // No dual package hazard: both conditions resolve to the same module instance
+      const script = `
+        const assert = require('node:assert');
+        const cjs = require('./dist/server/index.cjs');
+        import('./dist/server/index.cjs').then((esm) => {
+          assert.strictEqual(esm.default, cjs);
+          assert.strictEqual(typeof (cjs.default ?? cjs).register, 'function');
+        });
+      `;
+
+      expect(() =>
+        execFileSync(process.execPath, ['--input-type=commonjs', '-e', script], {
+          cwd,
+          stdio: 'pipe',
+        })
+      ).not.toThrow();
     });
   });
 });
