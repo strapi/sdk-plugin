@@ -75,6 +75,145 @@ function externalizeDepsPlugin(externals: string[]): Plugin {
   };
 }
 
+const isStrapiPackage = (id: string) => id.startsWith('@strapi/');
+
+const isDependency = (externals: string[], id: string) =>
+  externals.some((ext) => id === ext || id.startsWith(`${ext}/`));
+
+/** Extension of the subpath after `@scope/name`, e.g. `.json` for `@strapi/strapi/package.json`. */
+const subpathExtension = (id: string) => path.posix.extname(id.split('/').slice(2).join('/'));
+
+/** Subpaths `require()` loads as CommonJS or JSON. Others (e.g. `.mjs`, `.css`) stay external. */
+const REQUIRABLE_EXTENSIONS = new Set(['', '.js', '.cjs', '.json']);
+
+/**
+ * `@strapi/*` imports to load with `require()`: packages the plugin installs next to the app
+ * (dependencies and peerDependencies), at a subpath `require()` can load. A `@strapi/*` package
+ * listed only in devDependencies is bundled, like any other devDependency, because it is not
+ * installed with the published plugin.
+ */
+const isRequiredStrapiImport = (externals: string[], id: string) =>
+  isStrapiPackage(id) &&
+  isDependency(externals, id) &&
+  REQUIRABLE_EXTENSIONS.has(subpathExtension(id));
+
+const STRAPI_MODULE_PREFIX = '\0strapi-require:';
+// Keeps extension-based plugins, such as vite:json for `package.json`, off the generated module
+const STRAPI_MODULE_SUFFIX = '.strapi-require';
+const STRAPI_REQUIRE_ID = '\0strapi-require';
+
+/** The namespace `import()` gives, from a `require()` result; Rollup's `interop: 'auto'` shape. */
+const NAMESPACE_INTEROP =
+  '(m) => m && m.__esModule ? m : Object.freeze(Object.assign(Object.create(null), m, { default: m }))';
+
+/**
+ * Load `@strapi/*` with `require()` in every `./strapi-server` output, ESM included.
+ *
+ * `@strapi/*` packages map `import` to an ESM build and `require` to a CommonJS build. The ESM
+ * build crashes at boot (a named import from CommonJS lodash) and would be a second Strapi
+ * instance next to the CommonJS one running the app. Rollup keeps imports of external packages
+ * as written, so an ESM output, or a dynamic `import()` in the CommonJS output, would load it.
+ *
+ * - Static imports resolve to a small bundled module that loads the package with one shared
+ *   `createRequire` require function. Its `syntheticNamedExports` turn any named import into a
+ *   property of the `require()` result, and its default export follows Rollup's `interop: 'auto'`,
+ *   so imports keep the shapes they had.
+ * - Dynamic imports stay external and are rendered in place as `require()` (CommonJS) or
+ *   `createRequire(import.meta.url)()` (ESM), with the same namespace shape, so they add no chunks.
+ * - `export * from '@strapi/...'` fails the build: synthetic named exports can't be re-exported
+ *   with `export *`, so those names would silently go missing.
+ *
+ * This is what an ESM plugin otherwise does by hand with `createRequire(import.meta.url)`.
+ */
+function strapiRequirePlugin(externals: string[]): Plugin {
+  return {
+    name: 'strapi-require',
+    enforce: 'pre',
+    resolveId(source) {
+      if (source === STRAPI_REQUIRE_ID) {
+        return source;
+      }
+
+      if (isRequiredStrapiImport(externals, source)) {
+        return {
+          id: `${STRAPI_MODULE_PREFIX}${source}${STRAPI_MODULE_SUFFIX}`,
+          syntheticNamedExports: '__module',
+        };
+      }
+
+      return null;
+    },
+    resolveDynamicImport(specifier) {
+      if (typeof specifier === 'string' && isRequiredStrapiImport(externals, specifier)) {
+        return { id: specifier, external: true };
+      }
+
+      return null;
+    },
+    load(id) {
+      // One require function for the whole bundle
+      if (id === STRAPI_REQUIRE_ID) {
+        return [
+          "import { createRequire } from 'node:module';",
+          'export default createRequire(import.meta.url);',
+        ].join('\n');
+      }
+
+      if (id.startsWith(STRAPI_MODULE_PREFIX)) {
+        const source = id.slice(STRAPI_MODULE_PREFIX.length, -STRAPI_MODULE_SUFFIX.length);
+
+        return [
+          `import strapiRequire from ${JSON.stringify(STRAPI_REQUIRE_ID)};`,
+          `export const __module = strapiRequire(${JSON.stringify(source)});`,
+          'export default __module && __module.__esModule ? __module.default : __module;',
+        ].join('\n');
+      }
+
+      return null;
+    },
+    moduleParsed(info) {
+      for (const [source, names] of Object.entries(info.exportedBindings ?? {})) {
+        if (names.includes('*') && isRequiredStrapiImport(externals, source)) {
+          this.error(
+            `${info.id} re-exports everything from "${source}" with "export *". The server bundle ` +
+              `loads ${source} with require(), so the build can't tell which names it has. ` +
+              `Re-export the names you need instead: export { name } from '${source}';`
+          );
+        }
+      }
+    },
+    renderDynamicImport({ format, targetModuleId }) {
+      if (!targetModuleId || !isRequiredStrapiImport(externals, targetModuleId)) {
+        return null;
+      }
+
+      if (format === 'cjs') {
+        return {
+          left: `Promise.resolve().then(() => (${NAMESPACE_INTEROP})(require(`,
+          right: ')))',
+        };
+      }
+
+      if (format === 'es') {
+        return {
+          left: `import('node:module').then(({ createRequire }) => (${NAMESPACE_INTEROP})(createRequire(import.meta.url)(`,
+          right: ')))',
+        };
+      }
+
+      return null;
+    },
+    // CommonJS output has no import.meta: give createRequire the file name instead
+    resolveImportMeta(property, { format, moduleId }) {
+      if (format === 'cjs' && property === 'url' && moduleId === STRAPI_REQUIRE_ID) {
+        return '__filename';
+      }
+
+      return null;
+    },
+  };
+}
+
 /**
  * When `import` and `require` point to the same file, build that one file in one format
  * instead of two copies. A single file under both conditions avoids the dual package hazard:
@@ -323,7 +462,12 @@ export async function createViteConfig(options: ViteConfigOptions): Promise<Inli
   // Entry file absolute path
   const entry = path.resolve(cwd, bundle.source);
 
-  const plugins: Plugin[] = [externalizeDepsPlugin(externals)];
+  const isStrapiServer = Boolean(bundle.isStrapiServer);
+  // strapiRequirePlugin handles @strapi/* before externalize-deps sees them
+  const plugins: Plugin[] = [
+    ...(isStrapiServer ? [strapiRequirePlugin(externals)] : []),
+    externalizeDepsPlugin(externals),
+  ];
 
   // Add React plugin for admin builds
   if (isAdmin) {
@@ -418,6 +562,10 @@ export async function createViteConfig(options: ViteConfigOptions): Promise<Inli
       },
       rollupOptions: {
         external(id) {
+          // ./strapi-server: strapiRequirePlugin loads these @strapi/* imports with require()
+          if (isStrapiServer && isRequiredStrapiImport(externals, id)) {
+            return false;
+          }
           // Externalize dependencies
           if (externals.some((ext) => id === ext || id.startsWith(`${ext}/`))) {
             return true;
