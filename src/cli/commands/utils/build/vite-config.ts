@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import { isBuiltin as isNodeBuiltin } from 'node:module';
 import path from 'node:path';
+import semver from 'semver';
 
 import { resolveDefaultExport } from '../esm-interop';
 
 import { loadReactPlugins } from './react-plugin-loader';
 
+import type { Logger } from '../logger';
 import type { BundleConfig } from './index';
 import type { InlineConfig, Plugin } from 'vite';
 import type dtsPlugin from 'vite-plugin-dts';
@@ -18,6 +20,17 @@ export interface ViteConfigOptions {
   silent?: boolean;
   /** Build target. Defaults to 'es2020' for admin, 'node20' for server */
   target?: string;
+  logger?: Logger;
+}
+
+interface PluginPackageJson {
+  type?: string;
+  dependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
+}
+
+function readPackageJson(cwd: string): PluginPackageJson {
+  return JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf-8'));
 }
 
 /**
@@ -25,10 +38,7 @@ export interface ViteConfigOptions {
  * Only dependencies and peerDependencies should be external.
  * devDependencies are BUNDLED (matches pack-up behavior).
  */
-function getExternals(cwd: string): string[] {
-  const pkgPath = path.join(cwd, 'package.json');
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
-
+function getExternals(pkg: PluginPackageJson): string[] {
   const externals = new Set<string>();
 
   // Only externalize dependencies and peerDependencies
@@ -66,20 +76,193 @@ function externalizeDepsPlugin(externals: string[]): Plugin {
 }
 
 /**
- * Create Vite configuration for building a plugin bundle.
+ * Resolve where Rollup writes each format. The file names come from the package.json
+ * exports map, so the built files are exactly the ones `import` / `require` point at.
+ *
+ * Both outputs must share one directory: it is Vite's `outDir`, which `emptyOutDir` clears,
+ * so a nested or sibling directory would need a separate build per format.
  */
-export async function createViteConfig(options: ViteConfigOptions): Promise<InlineConfig> {
-  const { cwd, bundle, minify = false, sourcemap = false, silent = false, target } = options;
+function resolveOutputFiles(bundle: BundleConfig): {
+  outDir: string;
+  esmFileName?: string;
+  cjsFileName?: string;
+} {
+  const { esm, cjs } = bundle.output;
+  const outputPath = cjs ?? esm;
 
-  const externals = getExternals(cwd);
-  const isAdmin = bundle.type === 'admin';
-
-  // Determine output directory from whichever output is specified
-  const outputPath = bundle.output.cjs ?? bundle.output.esm;
   if (!outputPath) {
     throw new Error(`Bundle ${bundle.type} has no output paths specified`);
   }
+
   const outDir = path.dirname(outputPath);
+
+  if (esm && cjs) {
+    // Paths that differ only by case are two files on Linux, where a published package is usually
+    // installed, but one file on macOS and Windows, where Rollup would write one over the other
+    if (
+      path.normalize(esm) !== path.normalize(cjs) &&
+      path.normalize(esm).toLowerCase() === path.normalize(cjs).toLowerCase()
+    ) {
+      throw new Error(
+        `Bundle ${bundle.type}: "import" ("${esm}") and "require" ("${cjs}") differ only by case. ` +
+          'Case-sensitive file systems treat them as two files and others as one, so use distinct names.'
+      );
+    }
+
+    // One file can't hold both formats: Rollup would write one over the other
+    if (path.normalize(esm) === path.normalize(cjs)) {
+      throw new Error(
+        `Bundle ${bundle.type}: "import" and "require" both point to "${esm}", and one file can't hold ` +
+          'both the ESM and the CommonJS output. Remove the "import" condition: "default" already ' +
+          'covers import(). Or point "import" and "require" to separate files.'
+      );
+    }
+
+    if (path.normalize(path.dirname(esm)) !== path.normalize(outDir)) {
+      throw new Error(
+        `Bundle ${bundle.type}: the "import" and "require" outputs must be in the same directory ` +
+          `(got "${esm}" and "${cjs}")`
+      );
+    }
+  }
+
+  return {
+    outDir,
+    esmFileName: esm && path.basename(esm),
+    cjsFileName: cjs && path.basename(cjs),
+  };
+}
+
+/** Lowercased extension, so `index.MJS` is checked like `index.mjs`. */
+const extensionOf = (file: string) => path.extname(file).toLowerCase();
+
+/**
+ * Fail when an output extension pins the wrong module format whatever package.json#type says:
+ * Node always loads `.mjs` as ESM and `.cjs` as CommonJS.
+ */
+function assertExtensionMatchesFormat(bundle: BundleConfig): void {
+  const { cjs, esm } = bundle.output;
+
+  if (cjs && extensionOf(cjs) === '.mjs') {
+    throw new Error(
+      `Bundle ${bundle.type}: "require" points to "${cjs}", but Node always loads ".mjs" as ESM ` +
+        'and this output is CommonJS. Use a ".cjs" or ".js" extension.'
+    );
+  }
+
+  if (esm && extensionOf(esm) === '.cjs') {
+    throw new Error(
+      `Bundle ${bundle.type}: "import" points to "${esm}", but Node always loads ".cjs" as CommonJS ` +
+        'and this output is ESM. Use a ".mjs" or ".js" extension.'
+    );
+  }
+}
+
+/**
+ * First Strapi release whose plugin loader evaluates a `.cjs` or `.mjs` `strapi-server` entry
+ * (strapi/strapi#28280). Older releases only load `.js` and `.json`, and register any other
+ * entry as an empty plugin, without an error.
+ */
+const MIN_STRAPI_VERSION_FOR_CJS_SERVER_ENTRY = '5.67.0';
+
+/**
+ * Warn when an output extension makes Node load the file in the wrong module format,
+ * e.g. CommonJS written to a `.js` file in a `"type": "module"` package.
+ * The admin bundle is skipped: Strapi's admin build bundles it, Node never loads it.
+ */
+function warnOnModuleTypeMismatch(
+  bundle: BundleConfig,
+  pkg: PluginPackageJson,
+  logger: Logger
+): void {
+  if (bundle.type === 'admin') {
+    return;
+  }
+
+  const isModulePackage = pkg.type === 'module';
+  const { cjs, esm } = bundle.output;
+
+  if (isModulePackage && cjs && extensionOf(cjs) === '.js') {
+    const strapiNote = bundle.isStrapiServer
+      ? ` Strapi loads a ".cjs" server entry from v${MIN_STRAPI_VERSION_FOR_CJS_SERVER_ENTRY}; older versions register the plugin as empty.`
+      : '';
+
+    logger.warn(
+      `Bundle ${bundle.type}: "require" points to "${cjs}" but package.json has "type": "module", ` +
+        `so Node will load this CommonJS output as ESM. Use a ".cjs" extension instead.${strapiNote}`
+    );
+  }
+
+  if (!isModulePackage && esm && extensionOf(esm) === '.js') {
+    logger.warn(
+      `Bundle ${bundle.type}: "import" points to "${esm}" but package.json is not "type": "module", ` +
+        'so Node will load this ESM output as CommonJS. Use a ".mjs" extension instead.'
+    );
+  }
+}
+
+/**
+ * Warn when the `strapi-server` entry Strapi loads is a `.cjs` or `.mjs` file, and the plugin's
+ * `@strapi/strapi` peer range allows a Strapi release older than 5.67.0, which would register the
+ * plugin as empty. A plugin is published once and installed on many Strapi versions, so its author
+ * can't see this in their own app.
+ */
+function warnOnStrapiVersionForServerEntry(
+  bundle: BundleConfig,
+  pkg: PluginPackageJson,
+  logger: Logger
+): void {
+  // Strapi resolves the server entry with the `require` condition
+  const entry = bundle.output.cjs;
+
+  if (!bundle.isStrapiServer || !entry || !['.cjs', '.mjs'].includes(extensionOf(entry))) {
+    return;
+  }
+
+  const range = pkg.peerDependencies?.['@strapi/strapi'];
+  const minRange = `>=${MIN_STRAPI_VERSION_FOR_CJS_SERVER_ENTRY}`;
+
+  // An unparseable range can't be checked, so warn rather than stay silent
+  const allowsOlderStrapi = !range || !semver.validRange(range) || !semver.subset(range, minRange);
+
+  if (allowsOlderStrapi) {
+    const declared = range
+      ? `peerDependencies["@strapi/strapi"] is "${range}"`
+      : 'peerDependencies has no "@strapi/strapi"';
+
+    logger.warn(
+      `Bundle ${bundle.type}: Strapi loads "${entry}" only from v${MIN_STRAPI_VERSION_FOR_CJS_SERVER_ENTRY}; ` +
+        `older versions register the plugin as empty. ${declared}, which allows older versions. ` +
+        `Set it to "^${MIN_STRAPI_VERSION_FOR_CJS_SERVER_ENTRY}".`
+    );
+  }
+}
+
+/**
+ * Create Vite configuration for building a plugin bundle.
+ */
+export async function createViteConfig(options: ViteConfigOptions): Promise<InlineConfig> {
+  const {
+    cwd,
+    bundle,
+    minify = false,
+    sourcemap = false,
+    silent = false,
+    target,
+    logger,
+  } = options;
+
+  const pkg = readPackageJson(cwd);
+  const externals = getExternals(pkg);
+  const isAdmin = bundle.type === 'admin';
+
+  assertExtensionMatchesFormat(bundle);
+  const { outDir, esmFileName, cjsFileName } = resolveOutputFiles(bundle);
+
+  if (!silent && logger) {
+    warnOnModuleTypeMismatch(bundle, pkg, logger);
+    warnOnStrapiVersionForServerEntry(bundle, pkg, logger);
+  }
 
   // Entry file absolute path
   const entry = path.resolve(cwd, bundle.source);
@@ -174,7 +357,8 @@ export async function createViteConfig(options: ViteConfigOptions): Promise<Inli
           ...(bundle.output.esm ? (['es'] as const) : []),
           ...(bundle.output.cjs ? (['cjs'] as const) : []),
         ],
-        fileName: (format) => (format === 'es' ? 'index.mjs' : 'index.js'),
+        // File names come from the exports map so they match package.json#type
+        fileName: (format) => (format === 'es' ? esmFileName : cjsFileName) as string,
       },
       rollupOptions: {
         external(id) {
