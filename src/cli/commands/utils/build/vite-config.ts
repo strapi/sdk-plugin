@@ -76,6 +76,50 @@ function externalizeDepsPlugin(externals: string[]): Plugin {
 }
 
 /**
+ * When `import` and `require` point to the same file, build that one file in one format
+ * instead of two copies. A single file under both conditions avoids the dual package hazard:
+ * a process that loads the plugin through both `import` and `require` still gets one module
+ * instance. The format follows the extension, and `package.json#type` for `.js`, the same way
+ * Node decides how to load the file. The admin bundle is always ESM, because Strapi's admin build
+ * reads its `import` condition.
+ */
+function resolveBundleOutputs(
+  bundle: BundleConfig,
+  pkg: PluginPackageJson
+): { bundle: BundleConfig; shared: boolean } {
+  const { esm, cjs } = bundle.output;
+
+  // Exact match only: paths that differ only by case fail in resolveOutputFiles
+  if (!esm || !cjs || path.normalize(esm) !== path.normalize(cjs)) {
+    return { bundle, shared: false };
+  }
+
+  const extension = path.extname(esm).toLowerCase();
+
+  // Node never loads the admin bundle: Strapi's admin build reads `import` and bundles it as ESM,
+  // whatever package.json#type says. A `.cjs` file is CommonJS to bundlers too, so it can't be shared.
+  if (bundle.type === 'admin' && extension === '.cjs') {
+    throw new Error(
+      `Bundle ${bundle.type}: "import" and "require" both point to "${esm}". Strapi's admin build ` +
+        'reads "import" as an ES module, and a ".cjs" file is CommonJS. Use a ".js" or ".mjs" file.'
+    );
+  }
+
+  const isEsm =
+    bundle.type === 'admin' ||
+    extension === '.mjs' ||
+    (extension !== '.cjs' && pkg.type === 'module');
+
+  return {
+    bundle: {
+      ...bundle,
+      output: { ...bundle.output, esm: isEsm ? esm : undefined, cjs: isEsm ? undefined : cjs },
+    },
+    shared: true,
+  };
+}
+
+/**
  * Resolve where Rollup writes each format. The file names come from the package.json
  * exports map, so the built files are exactly the ones `import` / `require` point at.
  *
@@ -106,15 +150,6 @@ function resolveOutputFiles(bundle: BundleConfig): {
       throw new Error(
         `Bundle ${bundle.type}: "import" ("${esm}") and "require" ("${cjs}") differ only by case. ` +
           'Case-sensitive file systems treat them as two files and others as one, so use distinct names.'
-      );
-    }
-
-    // One file can't hold both formats: Rollup would write one over the other
-    if (path.normalize(esm) === path.normalize(cjs)) {
-      throw new Error(
-        `Bundle ${bundle.type}: "import" and "require" both point to "${esm}", and one file can't hold ` +
-          'both the ESM and the CommonJS output. Remove the "import" condition: "default" already ' +
-          'covers import(). Or point "import" and "require" to separate files.'
       );
     }
 
@@ -212,7 +247,8 @@ function warnOnStrapiVersionForServerEntry(
   pkg: PluginPackageJson,
   logger: Logger
 ): void {
-  // Strapi resolves the server entry with the `require` condition
+  // Strapi resolves the server entry with the `require` condition. Read it from the requested
+  // outputs: a shared `.mjs` file is built as ESM only, but Strapi still loads it.
   const entry = bundle.output.cjs;
 
   if (!bundle.isStrapiServer || !entry || !['.cjs', '.mjs'].includes(extensionOf(entry))) {
@@ -239,12 +275,30 @@ function warnOnStrapiVersionForServerEntry(
 }
 
 /**
+ * Warn when `import` and `require` of `./strapi-server` share one ES module file. Strapi loads it
+ * with `require()`, which needs Node's `require(esm)`: Node before 22.12 (or 20.19 on Node 20)
+ * can't load it, and top-level `await` fails on every Node version.
+ */
+function warnOnSharedEsmServerEntry(bundle: BundleConfig, shared: boolean, logger: Logger): void {
+  if (!bundle.isStrapiServer || !shared || !bundle.output.esm) {
+    return;
+  }
+
+  logger.warn(
+    `Bundle ${bundle.type}: "import" and "require" both point to the ES module "${bundle.output.esm}". ` +
+      "Strapi loads the server entry with require(), which needs Node's require(esm): Node before 22.12 " +
+      "can't load it, and top-level await fails on every Node version. " +
+      'Point both to a ".cjs" file to load on every Node version.'
+  );
+}
+
+/**
  * Create Vite configuration for building a plugin bundle.
  */
 export async function createViteConfig(options: ViteConfigOptions): Promise<InlineConfig> {
   const {
     cwd,
-    bundle,
+    bundle: requestedBundle,
     minify = false,
     sourcemap = false,
     silent = false,
@@ -253,6 +307,7 @@ export async function createViteConfig(options: ViteConfigOptions): Promise<Inli
   } = options;
 
   const pkg = readPackageJson(cwd);
+  const { bundle, shared } = resolveBundleOutputs(requestedBundle, pkg);
   const externals = getExternals(pkg);
   const isAdmin = bundle.type === 'admin';
 
@@ -261,7 +316,8 @@ export async function createViteConfig(options: ViteConfigOptions): Promise<Inli
 
   if (!silent && logger) {
     warnOnModuleTypeMismatch(bundle, pkg, logger);
-    warnOnStrapiVersionForServerEntry(bundle, pkg, logger);
+    warnOnStrapiVersionForServerEntry(requestedBundle, pkg, logger);
+    warnOnSharedEsmServerEntry(bundle, shared, logger);
   }
 
   // Entry file absolute path
