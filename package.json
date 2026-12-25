@@ -75,7 +75,7 @@
     "prompts": "^2.4.2",
     "semver": "7.8.6",
     "typescript": "5.9.3",
-    "vite": "^6.4.2",
+    "vite": "^8.4.5",
     "vite-plugin-dts": "^4.5.4",
     "yup": "1.7.1"
   },
